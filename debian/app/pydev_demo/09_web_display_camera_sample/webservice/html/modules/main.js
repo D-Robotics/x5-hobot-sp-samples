@@ -13,7 +13,6 @@ createVideo();
 changeCheckboxShow();
 changeCheckboxSelect();
 protobufInit();
-multipathInit();
 
 function fullFloatMatrix(width, height) {
   let widths  = [...new Array(width).keys()];
@@ -147,6 +146,7 @@ function protobufInit() {
   protobuf.load('../../protos/x3.proto', function (err, root) {
     if (err) throw err;
     AwesomeMessage = root.lookupType('x3.FrameMessage');
+    multipathInit();
   });
 }
 
@@ -170,19 +170,19 @@ function wsInit(i, port) {
   let { socketIP, cameraId, id, netId } = socketParameters;
 
   // 部署
-  hostport = document.location.host;
+  let hostport = document.location.host;
   socketIP = hostport.replace(/_/g, '.');
-  socket = new ReconnectingWebSocket(`ws://${socketIP}:${port}`, null, { binaryType: 'arraybuffer' });
+  const socket = new ReconnectingWebSocket(`ws://${socketIP}:${port}`, null, { binaryType: 'arraybuffer' });
 
   // 本地开发用
   // let ip = '10.64.35.196'
-  // let socket = new ReconnectingWebSocket(`ws://${ip}:${port}`, null, { binaryType: 'arraybuffer' });
+  // const socket = new ReconnectingWebSocket(`ws://${ip}:${port}`, null, { binaryType: 'arraybuffer' });
 
   socket.onopen = function (e) {
     if (e.type === 'open') {
       let data = { filter_prefix: netId + '/' + cameraId + '/' + id };
       socket.send(JSON.stringify(data));
-      console.log('opened');
+      console.log('opened', port);
     }
   };
 

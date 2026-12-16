@@ -218,48 +218,100 @@ class YoloV5X:
         return xyxy, cls[keep], score[keep]
 
 
+def get_board_camera_num():
+    """Return the number of camera slots configured for this board, or 0."""
+    try:
+        with open('/sys/class/socinfo/board_id', 'r') as f:
+            board_id = f.read().strip()
+        with open('/etc/board_config.json', 'r') as f:
+            board_config = json.load(f)
+        board = board_config.get('board_' + board_id)
+        if board:
+            return int(board.get('camera_num', 0))
+    except (OSError, ValueError, TypeError):
+        pass
+    return 0
+
+
 class CameraManager:
     """
-    Manages camera capture and image encoding.
+    Manages camera capture and image encoding for one or more cameras.
 
     Note:
     - The image height is set to 1072 instead of 1080 because JPU encoding
       requires dimensions to be 16-byte aligned.
     - Using 1072 ensures compatibility while keeping overhead minimal.
+    - Multi-camera requires the spdev batch camera API (`open_cameras`);
+      the legacy single-camera API is kept as a fallback.
     """
 
-    def __init__(self):
-        self.cam = srcampy.Camera()
-        # Open camera with 16-aligned height (1072 instead of 1080)
-        self.cam.open_cam(0, -1, FPS, [512, 1920], [512, 1072])
-        self.encoder = srcampy.Encoder()
-        self.encoder.encode(0, 3, 1920, 1072)
+    MAX_CAMERAS = 8
 
-    def get_resized_image(self, channel: int, width: int, height: int) -> np.ndarray:
-        """
-        Capture and return a resized image for inference.
-        """
-        img = self.cam.get_img(channel, width, height)
-        return np.frombuffer(img, dtype=np.uint8)
+    def __init__(self, max_cameras=None):
+        if max_cameras is None:
+            max_cameras = get_board_camera_num() or self.MAX_CAMERAS
+        max_cameras = min(max_cameras, self.MAX_CAMERAS)
+        self.cams = []
+        self.encoders = []
+        self.batch_mode = hasattr(srcampy, "open_cameras")
 
-    def get_original_image(self):
+        if self.batch_mode:
+            # Open one camera at a time until no free MIPI host/sensor is left.
+            desc = {"video_index": -1, "width": 1920, "height": 1072}
+            for _ in range(max_cameras):
+                cams = srcampy.open_cameras([desc])
+                if not isinstance(cams, list) or not cams:
+                    break
+                self.cams.extend(cams)
+        else:
+            cam = srcampy.Camera()
+            if cam.open_cam(0, -1, FPS, [512, 1920], [512, 1072]) == 0:
+                self.cams.append(cam)
+
+        if not self.cams:
+            raise RuntimeError("No MIPI camera opened")
+
+        for _ in self.cams:
+            encoder = srcampy.Encoder()
+            ret = encoder.encode(0, 3, 1920, 1072)
+            if ret != 0:
+                print(f"Encoder init failed: {ret}")
+            self.encoders.append(encoder)
+
+    @property
+    def num_cameras(self):
+        return len(self.cams)
+
+    def get_original_image(self, camera_index=0):
         """
         Capture and return the original full-resolution image.
         """
-        return self.cam.get_img(2, 1920, 1072)
+        return self.cams[camera_index].get_img(2, 1920, 1072)
 
-    def encode_image(self, image):
+    def encode_image(self, camera_index, image):
         """
         Encode an image using the encoder.
         """
-        self.encoder.encode_file(image)
-        return self.encoder.get_img()
+        self.encoders[camera_index].encode_file(image)
+        return self.encoders[camera_index].get_img()
 
     def close(self):
         """
-        Close the camera.
+        Close all cameras and encoders.
         """
-        self.cam.close_cam()
+        for encoder in self.encoders:
+            try:
+                encoder.close()
+            except Exception:
+                pass
+        self.encoders = []
+        if self.batch_mode:
+            if self.cams:
+                srcampy.close_cameras(self.cams)
+        else:
+            for cam in self.cams:
+                cam.close_cam()
+        self.cams = []
 
 
 class WebSocketServer:
@@ -274,12 +326,14 @@ class WebSocketServer:
         port: int,
         model_handler: YoloV5X,
         camera_manager: CameraManager,
+        camera_index: int,
         detection_classes,
     ):
         self.host = host
         self.port = port
         self.model_handler = model_handler
         self.camera_manager = camera_manager
+        self.camera_index = camera_index
         self.detection_classes = detection_classes
 
         # Track active connections
@@ -294,12 +348,19 @@ class WebSocketServer:
             websocket.remote_address,
             "path:",
             getattr(websocket, "path", None),
+            "camera:",
+            self.camera_index,
         )
 
         self.active_connections.add(websocket)
 
         try:
             while True:
+                # The frame pipeline below is CPU/BPU blocking; yield so the
+                # event loop can accept the other camera's WebSocket handshake
+                # and interleave its frame loop.
+                await asyncio.sleep(0)
+
                 # Create a new FrameMessage for transmission
                 frame_msg = x3_pb2.FrameMessage()
                 frame_msg.img_.height_ = 1072
@@ -307,7 +368,7 @@ class WebSocketServer:
                 frame_msg.img_.type_ = "JPEG"
 
                 # Capture resized image for model inference
-                original_image = self.camera_manager.get_original_image()
+                original_image = self.camera_manager.get_original_image(self.camera_index)
                 if original_image is None:
                     print("Warning: failed to get frame from camera")
                     await asyncio.sleep(0.01)
@@ -357,7 +418,8 @@ class WebSocketServer:
 
                 # Encode image
                 try:
-                    encoded_image = self.camera_manager.encode_image(original_image)
+                    encoded_image = self.camera_manager.encode_image(
+                        self.camera_index, original_image)
                     frame_msg.img_.buf_ = encoded_image
                 except Exception as e:
                     print("Encode image error:", e)
@@ -386,6 +448,10 @@ class WebSocketServer:
         async with websockets.serve(self.handler, self.host, self.port):
             print(f"WebSocket server started on ws://{self.host}:{self.port}")
             await asyncio.Future()  # Run indefinitely
+
+
+async def run_servers(servers):
+    await asyncio.gather(*(server.start() for server in servers))
 
 
 def main():
@@ -423,6 +489,7 @@ def main():
 
     # Initialize camera manager
     camera_manager = CameraManager()
+    print(f"Detected {camera_manager.num_cameras} camera(s)")
 
     # Download model if missing
     if not os.path.exists(opt.model_path):
@@ -437,17 +504,25 @@ def main():
     # Print model meta info (input/output, shape, quantization)
     common.print_model_info(yolov5x.model)
 
-    # Start asynchronous WebSocket inference server
-    server = WebSocketServer(
-        "0.0.0.0",                      # Bind to all interfaces
-        8080,                           # Listening port
-        yolov5x,                        # YOLOv5X detector instance
-        camera_manager,                 # Camera input manager
-        detection_classes               # COCO label list
-    )
+    # Start one WebSocket inference server per camera, matching the web page:
+    # camera i listens on 8080 + 2 * i (8080, 8082, 8084 ...).
+    servers = [
+        WebSocketServer(
+            "0.0.0.0",                  # Bind to all interfaces
+            8080 + 2 * i,               # Listening port
+            yolov5x,                    # YOLOv5X detector instance
+            camera_manager,             # Camera input manager
+            i,                          # Camera index
+            detection_classes           # COCO label list
+        )
+        for i in range(camera_manager.num_cameras)
+    ]
 
-    # Run asyncio event loop for server
-    asyncio.run(server.start())
+    # Run asyncio event loop for all servers
+    try:
+        asyncio.run(run_servers(servers))
+    finally:
+        camera_manager.close()
 
 
 if __name__ == "__main__":
